@@ -53,7 +53,7 @@
 <body>
 <header>
   <h1>EndpointSlice 选路演练台</h1>
-  <span class="sub">单 Service · 双分片 · List/Watch · 断线续接 · 410 重列 · 重列期 503 不补发</span>
+  <span class="sub">单 Service · 双分片 + 可加入第三端 · List/Watch · 断线续接 · 410 重列 · 重列期 503 不补发 · 制品亲和与预热复用</span>
   <span id="syncBadge" class="badge warn">同步中…</span>
 </header>
 
@@ -88,6 +88,8 @@
       <button onclick="putShard()">写入分片</button>
       <button class="danger" onclick="removeShard()">删除该分片</button>
       <button class="ghost" onclick="presetRemoveB()">一键摘除 B（跨分片演练）</button>
+      <button class="ghost" onclick="joinC()">一键加入 C（orders-shard-2）</button>
+      <button class="danger" onclick="leaveC()">一键摘除 C</button>
     </div>
 
     <h2 style="margin-top:18px">③ Watch 控制</h2>
@@ -105,21 +107,40 @@
     <h2 style="margin-top:18px">④ 试单</h2>
     <div class="row">
       <div><label>单号</label><input type="text" id="orderNo" value="WO-0001"></div>
-      <div><label>选路时限（秒）</label><input type="number" id="deadline" value="3" step="0.5" min="0.1"></div>
-      <div><label>后端处理延迟（秒，验证已转发单照常等回执）</label>
-        <input type="number" id="backendDelay" value="0" step="0.5" min="0"></div>
+      <div><label>制品标识（可空；同一制品复用原后端预热）</label>
+        <input type="text" id="artifactId" value="release-001" placeholder="如 release-001"></div>
+      <div><label>选路时限（秒）</label><input type="number" id="deadline" value="8" step="0.5" min="0.1"></div>
+      <div><label>试单延迟（秒；带制品时是预热耗时）</label>
+        <input type="number" id="backendDelay" value="1.5" step="0.5" min="0"></div>
     </div>
     <div class="row"><button onclick="submitOrder()">提交工单</button>
       <button class="ghost" onclick="resetAll()">重置环境与记录</button></div>
     <pre class="log" id="orderResult" style="margin-top:10px;max-height:140px"></pre>
+    <p class="muted">留空制品标识则仍按合并名单轮询选路。填了标识时，同一份名单下该制品
+      总是发往同一端点；改分片后只有原发往被摘端点的制品改派，加入新端点时只有改派的制品去新端点。</p>
+  </section>
+
+  <!-- 回执核对 -->
+  <section class="panel" style="grid-column:1/-1">
+    <h2>⑥ 回执核对（本次页面提交的单子：实际去向 + 是否复用预热）</h2>
+    <table><thead><tr><th>单号</th><th>制品标识</th><th>网关选路</th><th>实际端点</th>
+      <th>后端回执</th><th>预热动作</th><th>是否复用预热</th><th>耗时</th></tr></thead>
+      <tbody id="receiptRows"></tbody></table>
+    <p class="muted" id="receiptHint"></p>
   </section>
 
   <!-- 后端实收 -->
   <section class="panel" style="grid-column:1/-1">
-    <h2>⑤ 后端实收记录（以两个 HTTP 后端自身落库为准）</h2>
-    <table><thead><tr><th>后端</th><th>序号</th><th>单号</th><th>详情</th><th>实收时间</th></tr></thead>
+    <h2>⑤ 后端实收记录（以每个 HTTP 后端自身落库为准；含尚未加入 Service 的第三端）</h2>
+    <table><thead><tr><th>后端</th><th>序号</th><th>单号</th><th>制品标识</th>
+      <th>预热动作</th><th>是否复用预热</th><th>等待</th><th>详情</th><th>实收时间</th></tr></thead>
       <tbody id="recordRows"></tbody></table>
     <p class="muted" id="recordHint"></p>
+    <h2 style="margin-top:14px">按制品汇总（每个制品实际落到哪个后端、预热是否只做一次）</h2>
+    <table><thead><tr><th>制品标识</th><th>各后端实收单数</th><th>预热缓存</th></tr></thead>
+      <tbody id="artifactRows"></tbody></table>
+    <p class="muted">「预热缓存」列出现该制品的后端，说明它在本进程内已完成过一次预热；
+      同一制品反复试单时，正常情况下只会在一个后端看到这份缓存。</p>
   </section>
 </div>
 
@@ -141,11 +162,18 @@ function toast(msg, ok=true) {
 const fmt = t => new Date(t*1000).toLocaleTimeString('zh-CN', {hour12:false}) +
                  '.' + String(Math.floor((t*1000)%1000)).padStart(3,'0');
 
+// 最近一次刷新拿到的配置与名单，给「一键加入 C」推断第三端地址
+let lastConfig = {recordTargets: []};
+let lastShardEndpoints = [];
+
 async function refresh() {
   try {
-    const [{data:st}, {data:mock}, {data:rec}] = await Promise.all([
-      api('/status'), api('/mock/state'), api('/backends/records')]);
+    const [{data:st}, {data:mock}, {data:rec}, {data:cfg}] = await Promise.all([
+      api('/status'), api('/mock/state'), api('/backends/records'), api('/config')]);
     const t = st.tracker;
+    lastConfig = cfg;
+    lastShardEndpoints = Object.values(t.shards).flat()
+      .map(ep=>ep.ip + ':' + ep.port);
     $('syncBadge').className = 'badge ' + (t.relisting ? 'warn' : 'ok');
     $('syncBadge').textContent = t.relisting ? '重列中（新单等待完整名单）' : '名单已同步';
     $('kv').innerHTML = [
@@ -154,8 +182,11 @@ async function refresh() {
       ['已完成首次 List', t.hasSynced],
       ['重列次数 / Watch 重连次数', `${t.relistCount} / ${t.watchReconnectCount}`],
       ['List 人为延迟', mock.relistDelaySeconds + ' s'],
-      ['已接受 / 重列超时503 / 无端点503 / 转发失败',
-        `${st.metrics.accepted} / ${st.metrics.rejected_relist_timeout} / ${st.metrics.rejected_no_endpoint} / ${st.metrics.forward_errors}`],
+      ['已接受（含制品）/ 重列超时503 / 无端点503 / 转发失败',
+        `${st.metrics.accepted}（${st.metrics.accepted_with_artifact}） / ` +
+        `${st.metrics.rejected_relist_timeout} / ${st.metrics.rejected_no_endpoint} / ${st.metrics.forward_errors}`],
+      ['制品选路方式', cfg.artifactRouting === 'rendezvous-hash'
+        ? 'rendezvous hash（网关不存逐制品映射）' : cfg.artifactRouting],
     ].map(([k,v])=>`<div class="k">${k}</div><div>${v}</div>`).join('');
 
     const rows = [];
@@ -172,16 +203,65 @@ async function refresh() {
     $('trackerLog').textContent = t.log.map(l=>`[${fmt(l.at)}] ${l.message}`).join('\n') || '暂无日志';
 
     const recRows = [];
+    const artifactMap = {};
+    const backendNames = [];
     for (const b of rec.backends) {
-      if (b.error) { recRows.push(`<tr><td>${b.backend}</td><td colspan=4 class="muted">查询失败：${b.error}</td></tr>`); continue; }
-      (b.records||[]).forEach(r=>recRows.push(
-        `<tr><td>${r.backend}</td><td>${r.seq}</td><td class="pill">${r.order_no}</td>
-         <td>${r.detail||''}</td><td>${fmt(r.received_at)}</td></tr>`));
+      if (b.error) { recRows.push(`<tr><td>${b.backend}</td><td colspan=8 class="muted">查询失败：${b.error}</td></tr>`); continue; }
+      backendNames.push(b.backend);
+      (b.records||[]).forEach(r=>{
+        const w = r.warmup || {};
+        recRows.push(
+          `<tr><td>${r.backend}</td><td>${r.seq}</td><td class="pill">${r.order_no}</td>
+           <td class="pill">${r.artifact_identifier||'—'}</td>
+           <td>${w.action||'—'}</td>
+           <td>${w.reused ? '是' : (r.artifact_identifier ? '否' : '—')}</td>
+           <td>${w.waited_ms != null ? w.waited_ms + ' ms' : '—'}</td>
+           <td>${r.detail||''}</td><td>${fmt(r.received_at)}</td></tr>`);
+        if (r.artifact_identifier) {
+          const m = artifactMap[r.artifact_identifier] ||= {counts:{}, warm:[]};
+          m.counts[r.backend] = (m.counts[r.backend]||0) + 1;
+        }
+      });
+      for (const [artifact, info] of Object.entries(b.warmups||{})) {
+        const m = artifactMap[artifact] ||= {counts:{}, warm:[]};
+        m.warm.push(`${b.backend}${info.in_progress ? '（预热中）' : ''}`);
+      }
     }
-    $('recordRows').innerHTML = recRows.join('') || '<tr><td colspan=5 class=muted>后端暂无实收记录</td></tr>';
+    $('recordRows').innerHTML = recRows.join('') || '<tr><td colspan=9 class=muted>后端暂无实收记录</td></tr>';
     const counts = rec.backends.map(b=>`${b.backend}: ${b.count ?? '-'} 单`).join('　');
     $('recordHint').textContent = counts + '（503 的工单不会出现在这里——网关未转发且不补发）';
+
+    const arrows = Object.entries(artifactMap).map(([artifact, m]) => {
+      const spread = Object.entries(m.counts).filter(([,c])=>c>0)
+        .map(([b,c])=>`${b}×${c}`).join(' + ');
+      return `<tr><td class="pill">${artifact}</td><td>${spread || '—'}</td>
+              <td>${m.warm.join('、') || '—'}</td></tr>`;
+    });
+    $('artifactRows').innerHTML = arrows.join('') || '<tr><td colspan=3 class=muted>暂无带标识的试单</td></tr>';
   } catch(e) { /* 刷新失败保留下一周期重试 */ }
+}
+
+// 本次页面提交的回执：核对实际去向与是否复用预热
+const receipts = [];
+function renderReceipts() {
+  const rows = receipts.slice().reverse().map(r=>{
+    if (r.status !== 200) {
+      return `<tr><td class="pill">${r.order_no}</td><td class="pill">${r.artifact||'—'}</td>
+        <td colspan=3 class="muted">HTTP ${r.status}：${r.reason||'被拒，未转发、不补发'}</td>
+        <td colspan=3></td></tr>`;
+    }
+    const w = r.warmup || {};
+    return `<tr><td class="pill">${r.order_no}</td><td class="pill">${r.artifact||'—'}</td>
+      <td>${r.gateway.routing_mode}</td>
+      <td class="pill">${r.gateway.endpoint.ip}:${r.gateway.endpoint.port}</td>
+      <td>${r.backend}</td><td>${w.action||'—'}</td>
+      <td>${r.artifact ? (w.reused?'<span class="badge ok">复用</span>':'<span class="badge warn">未复用</span>') : '—'}</td>
+      <td>${r.gateway.routing_elapsed_ms} ms</td></tr>`;
+  });
+  $('receiptRows').innerHTML = rows.join('') || '<tr><td colspan=8 class=muted>还没有提交过工单</td></tr>';
+  $('receiptHint').textContent = receipts.length
+    ? `本页共 ${receipts.length} 单；绿色「复用」表示后端没有重新预热，直接用了该制品的预热缓存。`
+    : '提交工单后，这里会逐单显示网关实际选中的端点与后端回执里的预热动作。';
 }
 
 async function putShard() {
@@ -198,6 +278,29 @@ async function removeShard() {
 async function presetRemoveB() {
   $('shardName').value = 'orders-shard-1'; await removeShard();
 }
+async function joinC() {
+  // 从配置的实收后端里挑一个当前不在任何分片中的端点（Docker 里是 backend-c:8000，
+  // 本机裸跑时是 127.0.0.1:18084），避免网页写死容器名。
+  const outside = (lastConfig.recordTargets || [])
+    .map(ep=>`${ep.ip}:${ep.port}`)
+    .filter(addr=>!lastShardEndpoints.includes(addr));
+  if (!outside.length) {
+    toast('没有可加入的第三端：请先摘除或手动填写分片', false); return;
+  }
+  const [host, port] = outside[0].split(/:(?=\d+$)/);
+  $('shardName').value = 'orders-shard-2';
+  $('epIp').value = host; $('epPort').value = port; $('epReady').value = 'true';
+  const body = {name:'orders-shard-2',
+    endpoints:[{addresses:[host], conditions:{ready:true}}],
+    ports:[{port:Number(port), protocol:'TCP'}]};
+  const r = await api('/mock/shard', {method:'POST', body:JSON.stringify(body)});
+  toast(`已加入 ${host}:${port}（orders-shard-2）：` + (r.ok?'成功':JSON.stringify(r.data)), r.ok);
+  refresh();
+}
+async function leaveC() {
+  const r = await api('/mock/remove', {method:'POST', body:JSON.stringify({name:'orders-shard-2'})});
+  toast('已摘除 C：' + (r.ok?'成功':JSON.stringify(r.data)), r.ok); refresh();
+}
 async function disconnect() {
   const r = await api('/mock/disconnect', {method:'POST', body:'{}'});
   toast('Watch 已断开，网关应从最后 RV 续接'); refresh();
@@ -212,13 +315,23 @@ async function setDelay() {
   toast('重列延迟已设置：' + r.data.relistDelaySeconds + ' s'); refresh();
 }
 async function submitOrder() {
+  const artifact = $('artifactId').value.trim();
   const body = {order_no:$('orderNo').value, detail:'来自演练台',
     routing_deadline_seconds:Number($('deadline').value),
     backend_delay:Number($('backendDelay').value)};
+  if (artifact) body.artifact_identifier = artifact;
   const r = await api('/orders', {method:'POST', body:JSON.stringify(body)});
   $('orderResult').textContent =
     `HTTP ${r.status}\n` + JSON.stringify(r.data, null, 2);
-  toast(r.ok ? `工单 ${body.order_no} 已转发` : `工单被拒（HTTP ${r.status}，不补发）`, r.ok);
+  receipts.push({status:r.status, order_no:body.order_no, artifact,
+                 reason:(r.data.reason||r.data.hint),
+                 gateway:r.data.gateway, warmup:r.data.warmup, backend:r.data.backend});
+  renderReceipts();
+  const reused = r.data.warmup && r.data.warmup.reused;
+  toast(r.ok
+    ? `工单 ${body.order_no} → ${r.data.backend}` +
+      (artifact ? (reused ? '（复用预热）' : `（预热 ${r.data.warmup.warmup_ms} ms）`) : '')
+    : `工单被拒（HTTP ${r.status}，不补发）`, r.ok);
   // 自增单号方便连续试单
   const n = Number(body.order_no.replace(/\D/g,'')) || 0;
   $('orderNo').value = 'WO-' + String(n+1).padStart(4,'0');
@@ -227,8 +340,10 @@ async function submitOrder() {
 async function resetAll() {
   await api('/mock/reset', {method:'POST', body:'{}'});
   await api('/backends/records/reset', {method:'POST', body:'{}'});
-  toast('已重置分片与实收记录'); refresh();
+  receipts.length = 0; renderReceipts();
+  toast('已重置分片、实收记录与预热缓存'); refresh();
 }
+renderReceipts();
 refresh(); setInterval(refresh, 1000);
 </script>
 </body>

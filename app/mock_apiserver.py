@@ -69,7 +69,11 @@ def _slice_object(name: str, body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _initial_state() -> Dict[str, Dict[str, Any]]:
-    """初始两个分片。容器里用服务名，本地裸跑时由测试脚本重置成 127.0.0.1。"""
+    """初始两个分片。容器里用服务名，本地裸跑时由测试脚本重置成 127.0.0.1。
+
+    backend-c 是「可加入的第三个后端」：服务已在跑，但默认不在任何 EndpointSlice
+    里，等演练时通过 /control/shard 或网页写进 orders-shard-2 才算加入。
+    """
     host_a = os.environ.get("BACKEND_A_HOST", "backend-a")
     host_b = os.environ.get("BACKEND_B_HOST", "backend-b")
     port_a = int(os.environ.get("BACKEND_A_PORT", os.environ.get("BACKEND_PORT", "8000")))
@@ -228,7 +232,7 @@ async def put_shard(payload: Dict[str, Any]) -> JSONResponse:
 
 
 @app.post("/control/remove")
-async def remove_shard(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def remove_shard(payload: Dict[str, Any]) -> Any:
     name = payload["name"]
     async with state_lock:
         if name not in shards:

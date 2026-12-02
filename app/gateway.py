@@ -21,28 +21,71 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from .tracker import EndpointTracker
 
 MOCK_APISERVER = os.environ.get("MOCK_APISERVER_URL", "http://mock-apiserver:8000")
+
+
+def _extra_record_targets() -> List[tuple]:
+    """实收记录查询要覆盖的后端，兜底那些当前不在任何 EndpointSlice 里的后端。
+
+    格式：逗号分隔的 host:port，未配置时为空。配置里通常列出全部后端
+    （含尚未加入 Service 的第三端），这样摘除分片后仍能核对实收。
+    """
+    raw = os.environ.get("BACKEND_RECORD_TARGETS", "")
+    out: List[tuple] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        host, _, port = item.rpartition(":")
+        try:
+            out.append((host, int(port)))
+        except ValueError:
+            continue
+    return out
 
 app = FastAPI(title="order-ingress-gateway")
 tracker = EndpointTracker(MOCK_APISERVER)
 
 _watch_task: Optional[asyncio.Task] = None
 _forward_client: Optional[httpx.AsyncClient] = None
-# 503 工单只做计数留痕，绝不保留单据本身用于补发
-_metrics = {"accepted": 0, "rejected_relist_timeout": 0, "rejected_no_endpoint": 0, "forward_errors": 0}
+# 503 工单只做计数留痕，绝不保留单据本身用于补发。
+# 注意：这里也不保存「制品 -> 端点」映射；制品选路是临场对当前 Ready 名单做 HRW。
+_metrics = {
+    "accepted": 0,
+    "accepted_with_artifact": 0,
+    "rejected_relist_timeout": 0,
+    "rejected_no_endpoint": 0,
+    "forward_errors": 0,
+}
 
 
 class OrderRequest(BaseModel):
     order_no: str
     detail: str = ""
+    # 发布制品标识（例如 release-001）：同一制品反复试单时必须落到同一 Ready 端点，
+    # 这样原后端的预热结果可以复用。留空则仍按轮询选路。
+    # 兼容 artifact / artifact_id 等常见字段名，统一规范化为 artifact_identifier。
+    artifact_identifier: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "artifact_identifier", "artifact", "artifact_id"),
+    )
     # 选路时限（秒）：从网关收到单子开始计时，仅用于“等名单/选端点”阶段
     routing_deadline_seconds: float = Field(default=3.0, gt=0, le=60.0)
     # 让后端慢处理，验证已转发工单照常等回执
     backend_delay: float = 0.0
+
+
+def _artifact_of(order: OrderRequest) -> Optional[str]:
+    """规范化制品标识：去首尾空白，空串视为未填。"""
+    if order.artifact_identifier is None:
+        return None
+    artifact = order.artifact_identifier.strip()
+    return artifact or None
 
 
 @app.on_event("startup")
@@ -91,9 +134,16 @@ async def submit_order(order: OrderRequest) -> JSONResponse:
             },
         )
 
-    # 2) 选路：合并去重后的 Ready 端点轮询
-    endpoint = await tracker.pick_endpoint()
-    if endpoint is None:
+    # 2) 选路：填了制品标识 -> 该制品稳定落到同一端点（只在名单变化时改派）；
+    #    未填 -> 合并去重后的 Ready 端点轮询
+    artifact = _artifact_of(order)
+    if artifact is not None:
+        selected_ep = await tracker.endpoint_for_artifact(artifact)
+        routing_mode = "artifact"
+    else:
+        selected_ep = await tracker.pick_endpoint()
+        routing_mode = "round_robin"
+    if selected_ep is None:
         _metrics["rejected_no_endpoint"] += 1
         return JSONResponse(
             status_code=503,
@@ -105,9 +155,14 @@ async def submit_order(order: OrderRequest) -> JSONResponse:
         )
 
     # 3) 转发。选路已完成，之后即使进入重列也照常等回执；失败不重试、不补发。
-    ip, port = endpoint
+    ip, port = selected_ep
     url = f"http://{ip}:{port}/orders"
-    payload = order.model_dump()
+    payload = {
+        "order_no": order.order_no,
+        "detail": order.detail,
+        "artifact_identifier": artifact,
+        "delay": order.backend_delay,
+    }
     started = time.monotonic()
     assert _forward_client is not None
     try:
@@ -126,12 +181,16 @@ async def submit_order(order: OrderRequest) -> JSONResponse:
             },
         )
     _metrics["accepted"] += 1
+    if artifact is not None:
+        _metrics["accepted_with_artifact"] += 1
     return JSONResponse(
         status_code=resp.status_code,
         content={
             **body,
             "gateway": {
                 "endpoint": {"ip": ip, "port": port},
+                "routing_mode": routing_mode,
+                "artifact_identifier": artifact,
                 "routing_elapsed_ms": round((time.monotonic() - started) * 1000, 1),
             },
         },
@@ -145,6 +204,17 @@ async def submit_order(order: OrderRequest) -> JSONResponse:
 async def status() -> Dict[str, Any]:
     snap = await tracker.snapshot()
     return {"tracker": snap, "metrics": dict(_metrics)}
+
+
+@app.get("/config")
+async def config() -> Dict[str, Any]:
+    """给网页用的部署信息：实收查询覆盖的后端列表（含尚未加入 Service 的）。"""
+    targets = sorted(set(_extra_record_targets()))
+    return {
+        "mockApiserver": MOCK_APISERVER,
+        "recordTargets": [{"ip": ip, "port": port} for ip, port in targets],
+        "artifactRouting": "rendezvous-hash",
+    }
 
 
 @app.get("/mock/state")
@@ -198,9 +268,11 @@ async def ctl_reset():
 @app.get("/backends/records")
 async def backend_records() -> Dict[str, Any]:
     snap = await tracker.snapshot()
-    # 收集所有出现过的 (ip, port)，非 Ready / 已摘除的后端也尽量查一次
+    # 收集所有出现过的 (ip, port)，非 Ready / 已摘除的后端也尽量查一次；
+    # 再补上名单外配置的第三后端，未加入时也能看到它是否收到过单。
     targets = sorted(
         {(ep["ip"], ep["port"]) for shard in snap["shards"].values() for ep in shard}
+        | set(_extra_record_targets())
     )
     assert _forward_client is not None
     results: List[Dict[str, Any]] = []
@@ -222,6 +294,7 @@ async def backend_records_reset() -> Dict[str, Any]:
     snap = await tracker.snapshot()
     targets = sorted(
         {(ep["ip"], ep["port"]) for shard in snap["shards"].values() for ep in shard}
+        | set(_extra_record_targets())
     )
     assert _forward_client is not None
 

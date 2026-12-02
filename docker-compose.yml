@@ -36,6 +36,19 @@ services:
       timeout: 2s
       retries: 10
 
+  # 第三个后端：默认不在任何 EndpointSlice 中，演练时通过网页/接口把它写进
+  # orders-shard-2 才算「加入 Service」。
+  backend-c:
+    build: .
+    command: uvicorn app.backend:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_NAME: backend-c
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
   gateway:
     build: .
     command: uvicorn app.gateway:app --host 0.0.0.0 --port 8000
@@ -46,7 +59,11 @@ services:
         condition: service_healthy
       backend-b:
         condition: service_healthy
+      backend-c:
+        condition: service_healthy
     environment:
       MOCK_APISERVER_URL: http://mock-apiserver:8000
+      # 实收记录查询覆盖全部后端，含尚未加入 Service 的 backend-c
+      BACKEND_RECORD_TARGETS: backend-a:8000,backend-b:8000,backend-c:8000
     ports:
       - "8080:8000"

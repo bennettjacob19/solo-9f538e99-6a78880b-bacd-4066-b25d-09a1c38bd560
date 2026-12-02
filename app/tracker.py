@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,13 @@ EndpointKey = Tuple[str, int]
 
 # mock 端每秒发出一个静默保活帧；超过此时长收不到任何字节即判定为半开连接
 WATCH_IDLE_TIMEOUT = 20.0
+
+
+def _artifact_score(artifact: str, endpoint: EndpointKey) -> bytes:
+    """rendezvous hash：score = sha256(制品标识, IP, 端口)。取最大者。"""
+    ip, port = endpoint
+    material = f"{artifact}\x00{ip}\x00{port}".encode()
+    return hashlib.sha256(material).digest()
 
 
 @dataclass
@@ -102,7 +110,7 @@ class EndpointTracker:
         return self._usable.is_set()
 
     async def pick_endpoint(self) -> Optional[EndpointKey]:
-        """在合并去重后的 Ready 端点中轮询选一个。"""
+        """在合并去重后的 Ready 端点中轮询选一个（未填制品标识时的兜底）。"""
         async with self._lock:
             ready = sorted(self._state.ready)
             if not ready:
@@ -110,6 +118,22 @@ class EndpointTracker:
             idx = self._state.rr_cursor % len(ready)
             self._state.rr_cursor += 1
             return ready[idx]
+
+    async def endpoint_for_artifact(self, artifact: str) -> Optional[EndpointKey]:
+        """按制品标识在 Ready 端点集合上做 rendezvous hash（HRW）选路。
+
+        性质（与 K8s endpoint 摘除/加入的期望一致）：
+          * 只依赖「制品标识 + 当前 Ready 端点 (IP, port) 集合」，
+            网关不保存任何逐制品映射，重启/重列后结果照样一致；
+          * 同一份名单下，同一制品总是选中同一端点；
+          * 摘除一个端点时，只会改派原来选中该端点的制品，其余制品不变；
+          * 加入一个端点时，被改派的制品只会去新端点，不会在旧端点间来回倒。
+        """
+        async with self._lock:
+            ready = sorted(self._state.ready)
+        if not ready:
+            return None
+        return max(ready, key=lambda ep: (_artifact_score(artifact, ep), ep))
 
     # ------------------------------------------------------------------
     # 分片解析与合并
